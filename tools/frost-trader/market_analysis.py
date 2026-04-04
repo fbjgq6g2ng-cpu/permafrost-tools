@@ -41,35 +41,35 @@ from backtest import Backtester, BacktestConfig, monte_carlo
 # ── Synthetic Market Parameters ───────────────────────────────────────────────
 # Price / vol calibrated to early-2026 crypto environment
 MARKET_PARAMS = {
-    # Prices updated 2026-04-04 via WebSearch (CoinMarketCap / CoinDesk live data)
+    # Prices updated 2026-04-04 session-2 via WebSearch (CoinMarketCap live data)
     "BTC": {
-        "price":    67_119.0,     # $67,119 as of 2026-04-04
+        "price":    83_946.0,     # $83,946 as of 2026-04-04
         "annual_vol": 0.72,
-        "annual_drift": 0.05,     # reduced drift reflecting post-ATH correction
+        "annual_drift": 0.03,
         "label":    "Bitcoin",
     },
     "ETH": {
-        "price":    2_059.0,      # $2,059 as of 2026-04-04
+        "price":    2_135.0,      # $2,135 as of 2026-04-04
         "annual_vol": 0.85,
-        "annual_drift": 0.04,
+        "annual_drift": 0.03,
         "label":    "Ethereum",
     },
     "SOL": {
-        "price":    80.32,        # $80.32 as of 2026-04-04
+        "price":    83.0,         # $83 as of 2026-04-04
         "annual_vol": 1.10,
-        "annual_drift": 0.06,
+        "annual_drift": 0.04,
         "label":    "Solana",
     },
     "BNB": {
-        "price":    589.0,        # $589 as of 2026-04-04
+        "price":    590.0,        # $590 as of 2026-04-04
         "annual_vol": 0.65,
-        "annual_drift": 0.03,
+        "annual_drift": 0.02,
         "label":    "BNB",
     },
     "XRP": {
-        "price":    1.32,         # $1.32 as of 2026-04-04
+        "price":    1.36,         # $1.36 as of 2026-04-04
         "annual_vol": 0.95,
-        "annual_drift": 0.02,
+        "annual_drift": 0.01,
         "label":    "XRP",
     },
 }
