@@ -23,12 +23,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +81,7 @@ class ExecConfig:
     cooldown_bars: int     = 5
     seed: Optional[int]    = None
     speed: float           = 0.0       # seconds between bars (0 = instant)
+    save: bool             = True      # persist session JSON to disk
 
 
 # ── Open Position Tracker ─────────────────────────────────────────────────────
@@ -510,6 +513,105 @@ class PaperTradingEngine:
         print(BOLD("═" * 72))
         print()
 
+        # ── Persist session to disk ───────────────────────────────────────────
+        if self.cfg.save:
+            self._save_session(trades, equity, total_pnl, total_ret,
+                               win_rate, avg_win, avg_loss, pf,
+                               max_dd, sharpe, reasons)
+
+    def _save_session(
+        self,
+        trades: List[ClosedTrade],
+        equity: float,
+        total_pnl: float,
+        total_ret: float,
+        win_rate: float,
+        avg_win: float,
+        avg_loss: float,
+        pf: float,
+        max_dd: float,
+        sharpe: float,
+        reasons: Dict[str, int],
+    ):
+        cfg = self.cfg
+        now = datetime.now(tz=timezone.utc)
+        sym_slug = "_".join(cfg.symbols[:3])
+        session_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{sym_slug}_{cfg.interval}"
+
+        by_symbol: Dict[str, Dict] = {}
+        for sym in cfg.symbols:
+            ts = [t for t in trades if t.symbol == sym]
+            wins = [t for t in ts if t.net_pnl > 0]
+            by_symbol[sym] = {
+                "trades": len(ts),
+                "win_rate": round(len(wins) / len(ts), 4) if ts else 0,
+                "total_pnl": round(sum(t.net_pnl for t in ts), 4),
+                "avg_win":  round(sum(t.net_pnl for t in wins) / len(wins), 4) if wins else 0,
+                "avg_loss": round(sum(t.net_pnl for t in ts if t.net_pnl <= 0) /
+                                  max(1, len([t for t in ts if t.net_pnl <= 0])), 4),
+            }
+
+        doc = {
+            "session_id":   session_id,
+            "run_at":       now.isoformat(),
+            "config": {
+                "symbols":        cfg.symbols,
+                "interval":       cfg.interval,
+                "total_bars":     cfg.total_bars,
+                "initial_balance": cfg.initial_balance,
+                "risk_per_trade": cfg.risk_per_trade,
+                "max_positions":  cfg.max_positions,
+                "buy_threshold":  cfg.buy_threshold,
+                "sell_threshold": cfg.sell_threshold,
+                "trailing_stop":  cfg.trailing_stop,
+                "trail_pct":      cfg.trail_pct,
+                "atr_stop_mult":  cfg.atr_stop_mult,
+                "tp_mult":        cfg.tp_mult,
+                "seed":           cfg.seed,
+            },
+            "summary": {
+                "total_trades":    len(trades),
+                "winning_trades":  sum(1 for t in trades if t.net_pnl > 0),
+                "losing_trades":   sum(1 for t in trades if t.net_pnl <= 0),
+                "win_rate":        round(win_rate, 4),
+                "total_pnl":       round(total_pnl, 4),
+                "total_return":    round(total_ret, 6),
+                "final_equity":    round(equity, 4),
+                "initial_balance": cfg.initial_balance,
+                "avg_win":         round(avg_win, 4),
+                "avg_loss":        round(avg_loss, 4),
+                "profit_factor":   round(pf, 4) if pf != float("inf") else None,
+                "max_drawdown":    round(max_dd, 6),
+                "sharpe_ratio":    round(sharpe, 4),
+            },
+            "by_symbol":     by_symbol,
+            "exit_breakdown": reasons,
+            "trades": [
+                {
+                    "symbol":       t.symbol,
+                    "entry_bar":    t.entry_bar,
+                    "exit_bar":     t.exit_bar,
+                    "entry_price":  t.entry_price,
+                    "exit_price":   t.exit_price,
+                    "quantity":     t.quantity,
+                    "net_pnl":      t.net_pnl,
+                    "pnl_pct":      t.pnl_pct,
+                    "commission":   t.commission,
+                    "exit_reason":  t.exit_reason,
+                    "strategy":     t.strategy,
+                    "duration_bars": t.duration_bars,
+                }
+                for t in trades
+            ],
+            "equity_curve": self.equity_curve[-100:],
+        }
+
+        sessions_dir = Path(os.path.expanduser("~/.frost-trader/sessions"))
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        out_path = sessions_dir / f"{session_id}.json"
+        out_path.write_text(json.dumps(doc, indent=2))
+        print(f"  💾 Session saved → {out_path}\n")
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -539,6 +641,8 @@ def main():
     parser.add_argument("--speed",    type=float, default=0.0,
                         help="Seconds between bars (0=instant)")
     parser.add_argument("--seed",     type=int,   default=20260403)
+    parser.add_argument("--no-save",  action="store_true",
+                        help="Do not persist session JSON to disk")
     args = parser.parse_args()
 
     cfg = ExecConfig(
@@ -553,6 +657,7 @@ def main():
         trailing_stop=not args.no_trail,
         speed=args.speed,
         seed=args.seed,
+        save=not args.no_save,
     )
 
     engine = PaperTradingEngine(cfg)
