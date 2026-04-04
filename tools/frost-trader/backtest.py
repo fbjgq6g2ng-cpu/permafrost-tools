@@ -38,8 +38,10 @@ class BacktestConfig:
     slippage_pct: float = 0.0005        # 0.05% market impact
     risk_per_trade_pct: float = 0.01    # 1% of portfolio per trade
     max_position_pct: float = 0.05      # max 5% in one symbol
-    default_stop_pct: float = 0.02      # 2% stop if no ATR
+    default_stop_pct: float = 0.02      # 2% stop if ATR unavailable
     take_profit_multiplier: float = 2.0 # TP = entry + N * stop_distance
+    atr_stop_multiplier: float = 0.0    # >0: use ATR×N as stop (overrides default_stop_pct)
+    atr_period: int = 14                # ATR period (used when atr_stop_multiplier > 0)
     allow_short: bool = False           # spot only by default
     min_candles_required: int = 50      # skip early candles
     cooldown_candles: int = 3           # bars before re-entering after exit
@@ -170,8 +172,15 @@ class Backtester:
                 if sig.signal == Signal.BUY:
                     fill_price = close * (1 + cfg.slippage_pct)
 
-                    # Position sizing
-                    stop_dist = fill_price * cfg.default_stop_pct
+                    # Position sizing — ATR-based stop if configured
+                    if cfg.atr_stop_multiplier > 0:
+                        from strategy import atr as _atr
+                        atr_vals = _atr(window, cfg.atr_period)
+                        atr_val = next((v for v in reversed(atr_vals) if v is not None), None)
+                        stop_dist = (atr_val * cfg.atr_stop_multiplier
+                                     if atr_val else fill_price * cfg.default_stop_pct)
+                    else:
+                        stop_dist = fill_price * cfg.default_stop_pct
                     sl = fill_price - stop_dist
                     tp = fill_price + stop_dist * cfg.take_profit_multiplier
 

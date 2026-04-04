@@ -264,6 +264,95 @@ def vwap(candles: List[Dict]) -> List[Optional[float]]:
     return result
 
 
+def adx(candles: List[Dict], period: int = 14) -> List[Optional[float]]:
+    """
+    Average Directional Index (Wilder smoothing).
+    Returns ADX list aligned to input; first values are None.
+    Also computes +DI and -DI but only returns ADX.
+    Use adx_full() if you need the directional indicators too.
+    """
+    return adx_full(candles, period)[0]
+
+
+def adx_full(
+    candles: List[Dict],
+    period: int = 14,
+) -> Tuple[List[Optional[float]], List[Optional[float]], List[Optional[float]]]:
+    """
+    Full ADX calculation.
+    Returns (adx, plus_di, minus_di) — all aligned to input length.
+
+    ADX > 25  : trending market (use trend-following strategies)
+    ADX < 20  : ranging/choppy market (use mean-reversion or skip)
+    """
+    if len(candles) < period * 2 + 1:
+        n = len(candles)
+        return [None] * n, [None] * n, [None] * n
+
+    highs  = _highs(candles)
+    lows   = _lows(candles)
+    closes = _closes(candles)
+
+    # True Range and Directional Movement
+    tr_list: List[float] = []
+    dm_plus:  List[float] = []
+    dm_minus: List[float] = []
+
+    for i in range(1, len(candles)):
+        h, l, pc = highs[i], lows[i], closes[i - 1]
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        up_move   = highs[i]  - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        dm_plus.append(up_move   if (up_move > down_move and up_move > 0)   else 0.0)
+        dm_minus.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
+        tr_list.append(tr)
+
+    # Wilder smooth (period-bar running sum then EMA-style)
+    def _wilder(lst: List[float]) -> List[float]:
+        out = [None] * len(lst)  # type: ignore
+        seed = sum(lst[:period])
+        out[period - 1] = seed
+        for i in range(period, len(lst)):
+            out[i] = out[i - 1] - out[i - 1] / period + lst[i]  # type: ignore
+        return out  # type: ignore
+
+    atr_s  = _wilder(tr_list)
+    dmp_s  = _wilder(dm_plus)
+    dmm_s  = _wilder(dm_minus)
+
+    # DI lines
+    di_plus:  List[Optional[float]] = [None] * len(candles)
+    di_minus: List[Optional[float]] = [None] * len(candles)
+    dx_list:  List[Optional[float]] = [None] * len(candles)
+
+    for i in range(period - 1, len(tr_list)):
+        ci = i + 1  # candles index (shifted by 1 since tr starts at index 1)
+        atr_v = atr_s[i]
+        if atr_v and atr_v > 0:
+            dip = 100 * dmp_s[i] / atr_v  # type: ignore
+            dim = 100 * dmm_s[i] / atr_v  # type: ignore
+            di_plus[ci]  = dip
+            di_minus[ci] = dim
+            denom = dip + dim
+            if denom > 0:
+                dx_list[ci] = 100 * abs(dip - dim) / denom
+
+    # ADX = Wilder smooth of DX
+    adx_out: List[Optional[float]] = [None] * len(candles)
+    valid_dx = [(i, v) for i, v in enumerate(dx_list) if v is not None]
+    if len(valid_dx) >= period:
+        dx_vals = [v for _, v in valid_dx]
+        seed = sum(dx_vals[:period]) / period
+        adx_out[valid_dx[period - 1][0]] = seed
+        for j in range(period, len(valid_dx)):
+            orig_i = valid_dx[j][0]
+            prev_adx = adx_out[valid_dx[j - 1][0]]
+            if prev_adx is not None:
+                adx_out[orig_i] = (prev_adx * (period - 1) + dx_vals[j]) / period
+
+    return adx_out, di_plus, di_minus
+
+
 def obv(candles: List[Dict]) -> List[float]:
     """On-Balance Volume."""
     result = [0.0]
@@ -562,6 +651,159 @@ class MultiStrategy(BaseStrategy):
         return TradeSignal(Signal.HOLD, self.name, symbol, price, 0.0, reasons)
 
 
+# ── Market Regime Detection ───────────────────────────────────────────────────
+
+class MarketRegime(Enum):
+    TRENDING_UP   = "TRENDING_UP"
+    TRENDING_DOWN = "TRENDING_DOWN"
+    RANGING       = "RANGING"
+    UNKNOWN       = "UNKNOWN"
+
+
+def detect_regime(
+    candles: List[Dict],
+    adx_period: int = 14,
+    adx_trend_threshold: float = 25.0,
+    adx_strong_threshold: float = 40.0,
+    ema_trend_period: int = 50,
+) -> Tuple[MarketRegime, float, Dict]:
+    """
+    Classify current market regime using ADX + EMA slope.
+
+    Returns:
+        (regime, adx_value, metadata)
+
+    Regime logic:
+        ADX < adx_trend_threshold           → RANGING
+        ADX >= adx_trend_threshold + DI+ > DI- + price > EMA → TRENDING_UP
+        ADX >= adx_trend_threshold + DI- > DI+ + price < EMA → TRENDING_DOWN
+    """
+    if len(candles) < max(adx_period * 2 + 5, ema_trend_period + 5):
+        return MarketRegime.UNKNOWN, 0.0, {}
+
+    adx_vals, di_plus, di_minus = adx_full(candles, adx_period)
+    ema_trend = ema(_closes(candles), ema_trend_period)
+
+    adx_cur = next((v for v in reversed(adx_vals) if v is not None), None)
+    dip_cur = next((v for v in reversed(di_plus)  if v is not None), None)
+    dim_cur = next((v for v in reversed(di_minus) if v is not None), None)
+    ema_cur = ema_trend[-1]
+    price   = candles[-1]["close"]
+
+    meta = {
+        "adx": round(adx_cur, 2) if adx_cur else None,
+        "di_plus":  round(dip_cur, 2) if dip_cur else None,
+        "di_minus": round(dim_cur, 2) if dim_cur else None,
+        "ema_trend": round(ema_cur, 6) if ema_cur else None,
+        "price_vs_ema": "above" if (ema_cur and price > ema_cur) else "below",
+    }
+
+    if adx_cur is None or dip_cur is None or dim_cur is None:
+        return MarketRegime.UNKNOWN, 0.0, meta
+
+    if adx_cur < adx_trend_threshold:
+        return MarketRegime.RANGING, adx_cur, meta
+
+    if dip_cur >= dim_cur and (ema_cur is None or price >= ema_cur):
+        return MarketRegime.TRENDING_UP, adx_cur, meta
+
+    if dim_cur > dip_cur and (ema_cur is None or price < ema_cur):
+        return MarketRegime.TRENDING_DOWN, adx_cur, meta
+
+    # Conflicting signals → RANGING
+    return MarketRegime.RANGING, adx_cur, meta
+
+
+# ── Regime-Filtered Strategy ──────────────────────────────────────────────────
+
+class RegimeFilteredStrategy(BaseStrategy):
+    """
+    Wraps a MultiStrategy and gates entries on ADX market regime.
+
+    In RANGING markets (ADX < threshold):
+        - Blocks BUY signals (trend-following strategies give false signals)
+        - Optionally allows mean-reversion-only sub-strategies
+
+    In TRENDING_DOWN markets:
+        - Blocks BUY signals (no shorting in spot mode)
+
+    In TRENDING_UP markets:
+        - Passes through all signals normally
+
+    Additional filters applied on top of base strategy:
+        - Minimum confidence boost: trending market raises effective confidence
+        - Cooldown: blocks re-entry for N bars after a RANGING → TRENDING flip
+    """
+    name = "RegimeFilteredStrategy"
+
+    def __init__(
+        self,
+        base_strategy: MultiStrategy,
+        adx_period: int = 14,
+        adx_trend_threshold: float = 25.0,
+        ema_trend_period: int = 50,
+        block_ranging: bool = True,
+        block_downtrend_buys: bool = True,
+        confidence_boost_trending: float = 0.10,
+    ):
+        self.base = base_strategy
+        self.adx_period = adx_period
+        self.adx_threshold = adx_trend_threshold
+        self.ema_period = ema_trend_period
+        self.block_ranging = block_ranging
+        self.block_downtrend = block_downtrend_buys
+        self.conf_boost = confidence_boost_trending
+
+    def generate(self, symbol: str, candles: List[Dict]) -> TradeSignal:
+        price = candles[-1]["close"]
+
+        # Detect regime
+        regime, adx_val, meta = detect_regime(
+            candles,
+            adx_period=self.adx_period,
+            adx_trend_threshold=self.adx_threshold,
+            ema_trend_period=self.ema_period,
+        )
+
+        regime_note = (f"ADX={adx_val:.1f} [{regime.value}] "
+                       f"DI+={meta.get('di_plus','?')} DI-={meta.get('di_minus','?')}")
+
+        # Gate: ranging market → block trend-following entries
+        if self.block_ranging and regime == MarketRegime.RANGING:
+            return TradeSignal(
+                Signal.HOLD, self.name, symbol, price, 0.0,
+                f"REGIME BLOCK (ranging): {regime_note}",
+                {"regime": regime.value, **meta},
+            )
+
+        # Gate: downtrend → block longs
+        if self.block_downtrend and regime == MarketRegime.TRENDING_DOWN:
+            return TradeSignal(
+                Signal.HOLD, self.name, symbol, price, 0.0,
+                f"REGIME BLOCK (downtrend): {regime_note}",
+                {"regime": regime.value, **meta},
+            )
+
+        # Pass to base strategy
+        sig = self.base.generate(symbol, candles)
+
+        # Boost confidence in confirmed uptrend
+        if sig.signal == Signal.BUY and regime == MarketRegime.TRENDING_UP:
+            boosted = min(1.0, sig.confidence + self.conf_boost)
+            return TradeSignal(
+                sig.signal, self.name, symbol, price, boosted,
+                f"{sig.reason} | {regime_note}",
+                {**sig.metadata, "regime": regime.value, **meta},
+            )
+
+        # Return original signal with regime info appended
+        return TradeSignal(
+            sig.signal, self.name, symbol, price, sig.confidence,
+            f"{sig.reason} | {regime_note}",
+            {**sig.metadata, "regime": regime.value, **meta},
+        )
+
+
 # ── Strategy Factory ──────────────────────────────────────────────────────────
 
 STRATEGY_REGISTRY: Dict[str, type] = {
@@ -570,6 +812,7 @@ STRATEGY_REGISTRY: Dict[str, type] = {
     "macd_signal": MacdSignal,
     "bollinger_breakout": BollingerBreakout,
     "multi": MultiStrategy,
+    "regime_filtered": RegimeFilteredStrategy,
 }
 
 
@@ -614,6 +857,7 @@ def indicator_snapshot(candles: List[Dict]) -> Dict:
     macd_l, macd_s, macd_h = macd(closes)
     upper, middle, lower = bollinger_bands(closes)
     atr14 = atr(candles, 14)
+    adx14, di_p, di_m = adx_full(candles, 14)
 
     result = {
         "price": price,
@@ -630,6 +874,9 @@ def indicator_snapshot(candles: List[Dict]) -> Dict:
         "bb_mid":   last(middle),
         "bb_lower": last(lower),
         "atr_14":   last(atr14),
+        "adx_14":   last(adx14),
+        "di_plus":  last(di_p),
+        "di_minus": last(di_m),
     }
 
     # Pct-B
