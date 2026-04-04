@@ -698,6 +698,19 @@ class SignalDashboard:
             if src == "tradingview":
                 data_source = "tradingview"
 
+            # Scale entire candle series so the last close equals the real market price.
+            # Preserves all relative price movements (ratios intact) while anchoring
+            # the current price to the WebSearch-sourced real market price.
+            if src == "synthetic" and candles:
+                real_price = MARKET_PARAMS.get(sym_short, {}).get("price")
+                if real_price and candles[-1]["close"]:
+                    ratio = real_price / candles[-1]["close"]
+                    for c in candles:
+                        c["open"]   = round(c["open"]   * ratio, 8)
+                        c["high"]   = round(c["high"]   * ratio, 8)
+                        c["low"]    = round(c["low"]    * ratio, 8)
+                        c["close"]  = round(c["close"]  * ratio, 8)
+
             snap      = indicator_snapshot(candles)
             regime, adx_val, _ = detect_regime(candles, adx_trend_threshold=18.0)
             whale_r   = self.whale.analyze(candles) if show_whale else {}
