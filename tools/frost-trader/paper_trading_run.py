@@ -40,7 +40,7 @@ from market_analysis import generate_candles, MARKET_PARAMS, INTERVAL_HOURS
 from strategy import (
     Signal, TradeSignal,
     EmaCrossover, RsiMeanReversion, MacdSignal, BollingerBreakout,
-    MultiStrategy, indicator_snapshot, atr as calc_atr,
+    MultiStrategy, RegimeFilteredStrategy, indicator_snapshot, atr as calc_atr,
 )
 from risk import RiskConfig, RiskManager, PositionSize
 from portfolio import Portfolio, Position, Trade
@@ -82,6 +82,8 @@ class ExecConfig:
     seed: Optional[int]    = None
     speed: float           = 0.0       # seconds between bars (0 = instant)
     save: bool             = True      # persist session JSON to disk
+    use_regime: bool       = False     # wrap strategy with ADX regime filter
+    adx_threshold: float   = 18.0     # ADX minimum to allow entries
 
 
 # ── Open Position Tracker ─────────────────────────────────────────────────────
@@ -136,12 +138,25 @@ class PaperTradingEngine:
     def __init__(self, cfg: ExecConfig):
         self.cfg = cfg
 
-        self.strategy = MultiStrategy([
+        _base = MultiStrategy([
             (EmaCrossover(fast=9, slow=21, trend_period=50), 1.0),
             (RsiMeanReversion(oversold=32, overbought=68, trend_period=50), 1.2),
             (MacdSignal(fast=12, slow=26, signal_period=9), 1.0),
             (BollingerBreakout(period=20, std_dev=2.0, rsi_period=14), 0.6),
         ], buy_threshold=cfg.buy_threshold, sell_threshold=cfg.sell_threshold)
+
+        if cfg.use_regime:
+            self.strategy = RegimeFilteredStrategy(
+                _base,
+                adx_period=14,
+                adx_trend_threshold=cfg.adx_threshold,
+                ema_trend_period=50,
+                block_ranging=True,
+                block_downtrend_buys=True,
+                confidence_boost_trending=0.10,
+            )
+        else:
+            self.strategy = _base
 
         self.cash: float = cfg.initial_balance
         self.positions: Dict[str, LivePosition] = {}
@@ -387,7 +402,8 @@ class PaperTradingEngine:
         print(f"  Balance  : ${cfg.initial_balance:,.2f}   "
               f"Risk/trade: {cfg.risk_per_trade:.1%}   "
               f"Max pos: {cfg.max_positions}")
-        print(f"  Strategy : MultiStrategy  "
+        strategy_name = f"RegimeFiltered[ADX≥{cfg.adx_threshold}]" if cfg.use_regime else "MultiStrategy"
+        print(f"  Strategy : {strategy_name}  "
               f"(buy≥{cfg.buy_threshold}  sell≥{cfg.sell_threshold})")
         print(f"  SL/TP    : ATR×{cfg.atr_stop_mult} / ATR×{cfg.atr_stop_mult * cfg.tp_mult}  "
               f"{'| Trailing ' + str(cfg.trail_pct*100)+'%' if cfg.trailing_stop else ''}")
@@ -568,6 +584,8 @@ class PaperTradingEngine:
                 "atr_stop_mult":  cfg.atr_stop_mult,
                 "tp_mult":        cfg.tp_mult,
                 "seed":           cfg.seed,
+                "use_regime":     cfg.use_regime,
+                "adx_threshold":  cfg.adx_threshold,
             },
             "summary": {
                 "total_trades":    len(trades),
@@ -637,12 +655,18 @@ def main():
     parser.add_argument("--max-pos",  type=int,   default=3)
     parser.add_argument("--buy-thr",  type=float, default=0.28)
     parser.add_argument("--sell-thr", type=float, default=0.28)
+    parser.add_argument("--atr-mult",  type=float, default=2.5,
+                        help="ATR stop-loss multiplier (default 2.5)")
     parser.add_argument("--no-trail", action="store_true")
     parser.add_argument("--speed",    type=float, default=0.0,
                         help="Seconds between bars (0=instant)")
     parser.add_argument("--seed",     type=int,   default=20260403)
     parser.add_argument("--no-save",  action="store_true",
                         help="Do not persist session JSON to disk")
+    parser.add_argument("--regime",   action="store_true",
+                        help="Enable ADX regime filter (block ranging/downtrend entries)")
+    parser.add_argument("--adx-thr",  type=float, default=18.0,
+                        help="ADX threshold for trend detection (default 18.0)")
     args = parser.parse_args()
 
     cfg = ExecConfig(
@@ -654,10 +678,13 @@ def main():
         max_positions=args.max_pos,
         buy_threshold=args.buy_thr,
         sell_threshold=args.sell_thr,
+        atr_stop_mult=args.atr_mult,
         trailing_stop=not args.no_trail,
         speed=args.speed,
         seed=args.seed,
         save=not args.no_save,
+        use_regime=args.regime,
+        adx_threshold=args.adx_thr,
     )
 
     engine = PaperTradingEngine(cfg)

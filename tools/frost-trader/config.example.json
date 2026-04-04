@@ -12,9 +12,16 @@
   "poll_interval_seconds": 60,
 
   "strategy": {
-    "name": "multi",
-    "buy_threshold":  0.4,
-    "sell_threshold": 0.4,
+    "name": "regime_filtered",
+    "_comment_name": "regime_filtered wraps multi with ADX market-regime gating (optimised 2026-04-03)",
+    "buy_threshold":  0.30,
+    "sell_threshold": 0.30,
+    "adx_period":          14,
+    "adx_trend_threshold": 18.0,
+    "ema_trend_period":    50,
+    "block_ranging":            true,
+    "block_downtrend_buys":     true,
+    "confidence_boost_trending": 0.10,
     "components": [
       {
         "name":   "ema_crossover",
@@ -23,8 +30,8 @@
       },
       {
         "name":   "rsi_mean_reversion",
-        "weight": 1.0,
-        "params": { "period": 14, "oversold": 30, "overbought": 70, "trend_period": 50 }
+        "weight": 1.2,
+        "params": { "period": 14, "oversold": 32, "overbought": 68, "trend_period": 50 }
       },
       {
         "name":   "macd_signal",
@@ -33,7 +40,7 @@
       },
       {
         "name":   "bollinger_breakout",
-        "weight": 0.5,
+        "weight": 0.6,
         "params": { "period": 20, "std_dev": 2.0, "rsi_period": 14 }
       }
     ]
@@ -48,7 +55,7 @@
     "max_risk_reward":         10.0,
     "default_stop_pct":        0.02,
     "default_tp_multiplier":   2.0,
-    "atr_stop_multiplier":     1.5,
+    "atr_stop_multiplier":     2.5,
     "max_daily_loss_pct":      0.05,
     "max_drawdown_pct":        0.15,
     "trade_cooldown_seconds":  300,
