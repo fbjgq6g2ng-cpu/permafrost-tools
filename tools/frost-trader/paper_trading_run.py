@@ -84,6 +84,8 @@ class ExecConfig:
     save: bool             = True      # persist session JSON to disk
     use_regime: bool       = False     # wrap strategy with ADX regime filter
     adx_threshold: float   = 18.0     # ADX minimum to allow entries
+    futures: bool          = False     # enable futures mode (long + short)
+    leverage: float        = 5.0      # leverage multiplier for futures
 
 
 # ── Open Position Tracker ─────────────────────────────────────────────────────
@@ -98,17 +100,23 @@ class LivePosition:
     take_profit: float
     cost_basis: float
     strategy: str
-    trail_active: bool   = False
-    peak_price: float    = 0.0
+    direction: str        = "LONG"    # "LONG" | "SHORT"
+    leverage: float       = 1.0
+    trail_active: bool    = False
+    peak_price: float     = 0.0
 
     def __post_init__(self):
         if self.peak_price == 0:
             self.peak_price = self.entry_price
 
     def unrealized_pnl(self, price: float) -> float:
-        return (price - self.entry_price) * self.quantity
+        if self.direction == "SHORT":
+            return (self.entry_price - price) * self.quantity * self.leverage
+        return (price - self.entry_price) * self.quantity * self.leverage
 
     def unrealized_pct(self, price: float) -> float:
+        if self.direction == "SHORT":
+            return (self.entry_price - price) / self.entry_price
         return (price - self.entry_price) / self.entry_price
 
 
@@ -206,7 +214,9 @@ class PaperTradingEngine:
                     window = self.candles[sym][: bar_i + 1]
                     sig = self.strategy.generate(sym, window)
                     if sig.signal == Signal.BUY:
-                        self._open_position(sym, bar_i, prices[sym], sig, window)
+                        self._open_position(sym, bar_i, prices[sym], sig, window, "LONG")
+                    elif sig.signal == Signal.SELL and cfg.futures:
+                        self._open_position(sym, bar_i, prices[sym], sig, window, "SHORT")
 
             # ── 3. Equity snapshot ────────────────────────────────────────────
             equity = self._equity(prices)
@@ -231,35 +241,40 @@ class PaperTradingEngine:
         price: float,
         sig: TradeSignal,
         window: List[Dict],
+        direction: str = "LONG",
     ):
         cfg = self.cfg
-        fill_price = price * (1 + cfg.slippage_pct)
+        slip = cfg.slippage_pct
+        # For SHORT, we sell at a slightly lower fill price
+        fill_price = price * (1 + slip) if direction == "LONG" else price * (1 - slip)
 
         # ATR-based stop / take-profit
         atr_vals = calc_atr(window, 14)
         atr_val = next((v for v in reversed(atr_vals) if v is not None), None)
+        stop_dist = (atr_val * cfg.atr_stop_mult) if atr_val else fill_price * 0.02
 
-        if atr_val:
-            stop_dist = atr_val * cfg.atr_stop_mult
-        else:
-            stop_dist = fill_price * 0.02
+        if direction == "LONG":
+            sl = fill_price - stop_dist
+            tp = fill_price + stop_dist * cfg.tp_mult
+        else:  # SHORT
+            sl = fill_price + stop_dist          # stop above entry
+            tp = fill_price - stop_dist * cfg.tp_mult  # profit below entry
 
-        sl = fill_price - stop_dist
-        tp = fill_price + stop_dist * cfg.tp_mult
-
-        # Position sizing: risk 1% of current equity
+        # Position sizing: risk 1% of equity per trade (on notional basis)
         equity = self._equity({sym: price})
         risk_amount = equity * cfg.risk_per_trade
         qty = risk_amount / stop_dist if stop_dist > 0 else 0
 
-        # Cap at 5% of equity
-        max_val = equity * 0.05
-        if qty * fill_price > max_val:
-            qty = max_val / fill_price
+        # Futures: margin = notional / leverage; cap margin at 5% of equity
+        notional  = qty * fill_price
+        margin    = notional / cfg.leverage if cfg.futures else notional
+        max_margin = equity * 0.05
+        if margin > max_margin:
+            margin = max_margin
+            qty = (margin * cfg.leverage if cfg.futures else margin) / fill_price
 
-        cost = qty * fill_price
-        commission = cost * cfg.commission_rate
-        total_cost = cost + commission
+        commission = (qty * fill_price) * cfg.commission_rate
+        total_cost = margin + commission
 
         if total_cost > self.cash or qty <= 0:
             return  # insufficient funds
@@ -275,19 +290,24 @@ class PaperTradingEngine:
             take_profit=tp,
             cost_basis=total_cost,
             strategy=sig.strategy,
-            trail_active=cfg.trailing_stop,
+            direction=direction,
+            leverage=cfg.leverage if cfg.futures else 1.0,
+            trail_active=cfg.trailing_stop and direction == "LONG",
         )
         self.positions[sym] = pos
         self.last_trade_bar[sym] = bar_i
 
         bar = self.candles[sym][bar_i]
-        dt = _bar_dt(bar)
-        rr = round((tp - fill_price) / stop_dist, 2) if stop_dist > 0 else 0
+        dt  = _bar_dt(bar)
+        rr  = round((abs(tp - fill_price)) / stop_dist, 2) if stop_dist > 0 else 0
+        lev_tag = f"  {cfg.leverage:.0f}x" if cfg.futures else ""
+        dir_color = GREEN if direction == "LONG" else RED
+        dir_arrow = "▶ LONG " if direction == "LONG" else "▼ SHORT"
 
         print(
-            f"  {dt}  {GREEN(BOLD('▶ OPEN '))}  {BOLD(sym):14s}"
-            f"  price={GREEN(f'${fill_price:,.4f}')}"
-            f"  qty={qty:.6f}"
+            f"  {dt}  {dir_color(BOLD(dir_arrow))}  {BOLD(sym):14s}"
+            f"  price={dir_color(f'${fill_price:,.4f}')}"
+            f"  qty={qty:.6f}{lev_tag}"
             f"  SL={RED(f'${sl:,.4f}')}"
             f"  TP={GREEN(f'${tp:,.4f}')}"
             f"  R:R={rr}"
@@ -299,32 +319,42 @@ class PaperTradingEngine:
         bar = self.candles[sym][bar_i]
         high = bar["high"]
         low  = bar["low"]
+        slip = self.cfg.slippage_pct
 
-        # Update trailing stop
-        if pos.trail_active and price > pos.peak_price:
-            pos.peak_price = price
-            new_sl = price * (1 - self.cfg.trail_pct)
-            if new_sl > pos.stop_loss:
-                pos.stop_loss = new_sl
+        if pos.direction == "LONG":
+            # Trailing stop (long only)
+            if pos.trail_active and price > pos.peak_price:
+                pos.peak_price = price
+                new_sl = price * (1 - self.cfg.trail_pct)
+                if new_sl > pos.stop_loss:
+                    pos.stop_loss = new_sl
 
-        # Check SL (use candle low)
-        if low <= pos.stop_loss:
-            exit_price = pos.stop_loss * (1 - self.cfg.slippage_pct)
-            self._close_position(sym, bar_i, exit_price, "STOP_LOSS")
-            return
+            # SL: candle low breaches stop
+            if low <= pos.stop_loss:
+                self._close_position(sym, bar_i, pos.stop_loss * (1 - slip), "STOP_LOSS")
+                return
+            # TP: candle high reaches target
+            if high >= pos.take_profit:
+                self._close_position(sym, bar_i, pos.take_profit * (1 - slip), "TAKE_PROFIT")
+                return
+            # Exit on SELL signal
+            window = self.candles[sym][: bar_i + 1]
+            if self.strategy.generate(sym, window).signal == Signal.SELL:
+                self._close_position(sym, bar_i, price * (1 - slip), "SIGNAL")
 
-        # Check TP (use candle high)
-        if high >= pos.take_profit:
-            exit_price = pos.take_profit * (1 - self.cfg.slippage_pct)
-            self._close_position(sym, bar_i, exit_price, "TAKE_PROFIT")
-            return
-
-        # Check SELL signal
-        window = self.candles[sym][: bar_i + 1]
-        sig = self.strategy.generate(sym, window)
-        if sig.signal == Signal.SELL:
-            exit_price = price * (1 - self.cfg.slippage_pct)
-            self._close_position(sym, bar_i, exit_price, "SIGNAL")
+        else:  # SHORT
+            # SL: candle high breaches stop (above entry)
+            if high >= pos.stop_loss:
+                self._close_position(sym, bar_i, pos.stop_loss * (1 + slip), "STOP_LOSS")
+                return
+            # TP: candle low reaches target (below entry)
+            if low <= pos.take_profit:
+                self._close_position(sym, bar_i, pos.take_profit * (1 + slip), "TAKE_PROFIT")
+                return
+            # Exit on BUY signal (cover short)
+            window = self.candles[sym][: bar_i + 1]
+            if self.strategy.generate(sym, window).signal == Signal.BUY:
+                self._close_position(sym, bar_i, price * (1 + slip), "SIGNAL")
 
     def _close_position(self, sym: str, bar_i: int, exit_price: float, reason: str):
         if sym not in self.positions:
@@ -332,14 +362,20 @@ class PaperTradingEngine:
         pos = self.positions.pop(sym)
         self.last_trade_bar[sym] = bar_i
 
-        proceeds   = exit_price * pos.quantity
-        commission = proceeds * self.cfg.commission_rate
-        net_proceeds = proceeds - commission
-        self.cash += net_proceeds
+        notional   = exit_price * pos.quantity
+        commission = notional * self.cfg.commission_rate
 
-        gross_pnl = (exit_price - pos.entry_price) * pos.quantity
-        net_pnl   = gross_pnl - commission - (pos.entry_price * pos.quantity * self.cfg.commission_rate)
-        pnl_pct   = (exit_price - pos.entry_price) / pos.entry_price
+        if pos.direction == "LONG":
+            gross_pnl = (exit_price - pos.entry_price) * pos.quantity * pos.leverage
+        else:  # SHORT: profit when price falls
+            gross_pnl = (pos.entry_price - exit_price) * pos.quantity * pos.leverage
+
+        entry_comm = pos.entry_price * pos.quantity * self.cfg.commission_rate
+        net_pnl    = gross_pnl - commission - entry_comm
+        pnl_pct    = gross_pnl / pos.cost_basis if pos.cost_basis else 0.0
+
+        # Return margin + net P&L
+        self.cash += pos.cost_basis + net_pnl
 
         trade = ClosedTrade(
             symbol=sym,
@@ -403,6 +439,8 @@ class PaperTradingEngine:
               f"Risk/trade: {cfg.risk_per_trade:.1%}   "
               f"Max pos: {cfg.max_positions}")
         strategy_name = f"RegimeFiltered[ADX≥{cfg.adx_threshold}]" if cfg.use_regime else "MultiStrategy"
+        mode_tag = f"FUTURES {cfg.leverage:.0f}x" if cfg.futures else "SPOT"
+        print(f"  Mode     : {mode_tag}")
         print(f"  Strategy : {strategy_name}  "
               f"(buy≥{cfg.buy_threshold}  sell≥{cfg.sell_threshold})")
         print(f"  SL/TP    : ATR×{cfg.atr_stop_mult} / ATR×{cfg.atr_stop_mult * cfg.tp_mult}  "
@@ -667,6 +705,10 @@ def main():
                         help="Enable ADX regime filter (block ranging/downtrend entries)")
     parser.add_argument("--adx-thr",  type=float, default=18.0,
                         help="ADX threshold for trend detection (default 18.0)")
+    parser.add_argument("--futures",  action="store_true",
+                        help="Futures mode: allow SHORT positions on SELL signals")
+    parser.add_argument("--leverage", type=float, default=5.0,
+                        help="Leverage multiplier for futures mode (default 5x)")
     args = parser.parse_args()
 
     cfg = ExecConfig(
@@ -685,6 +727,8 @@ def main():
         save=not args.no_save,
         use_regime=args.regime,
         adx_threshold=args.adx_thr,
+        futures=args.futures,
+        leverage=args.leverage,
     )
 
     engine = PaperTradingEngine(cfg)
