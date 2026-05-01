@@ -74,6 +74,10 @@ class RiskConfig:
     # Sizing method
     sizing_method: str = "fixed_fractional"  # fixed_fractional | kelly | atr_based
 
+    # Trailing stop
+    trailing_stop: bool  = True    # enable trailing stop on new positions
+    trail_pct:    float = 0.015   # trail distance as fraction of price (1.5%)
+
     @classmethod
     def from_dict(cls, d: Dict) -> "RiskConfig":
         cfg = cls()
