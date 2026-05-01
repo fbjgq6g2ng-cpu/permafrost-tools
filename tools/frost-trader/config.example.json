@@ -52,7 +52,9 @@
     "max_daily_loss_pct":      0.05,
     "max_drawdown_pct":        0.15,
     "trade_cooldown_seconds":  300,
-    "sizing_method":           "fixed_fractional"
+    "sizing_method":           "fixed_fractional",
+    "trailing_stop":           true,
+    "trail_pct":               0.015
   },
 
   "portfolio": {

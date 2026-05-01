@@ -241,6 +241,15 @@ python frost-scheduler.py --list       # Show tasks + status
 python frost-scheduler.py --validate   # Validate schedule.json
 python frost-scheduler.py --version    # Version info
 
+# Report (行程回報)
+python frost-report.py                 # Today's executed tasks (default)
+python frost-report.py --today         # Today's executed tasks
+python frost-report.py --recent [N]    # Tasks run in last N hours (default 24)
+python frost-report.py --all           # All tasks full status
+python frost-report.py --task <id>     # Single task detail
+python frost-report.py --log [N]       # Last N log lines (default 50)
+python frost-report.py --summary       # Compact one-line-per-task table
+
 # Ack
 python frost-ack.py pending <id>       # Mark dispatched
 python frost-ack.py ack <id>           # Mark completed

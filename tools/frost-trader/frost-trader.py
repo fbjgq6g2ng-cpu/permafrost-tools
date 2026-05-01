@@ -73,6 +73,8 @@ DEFAULT_CONFIG = {
         "max_drawdown_pct": 0.15,
         "trade_cooldown_seconds": 300,
         "sizing_method": "fixed_fractional",
+        "trailing_stop": True,
+        "trail_pct": 0.015,
     },
     "portfolio": {
         "initial_balance": 10000.0,
@@ -258,6 +260,22 @@ class TradingEngine:
                 # Check existing position for exit
                 if symbol in self.portfolio._positions:
                     pos = self.portfolio._positions[symbol]
+
+                    # Update trailing stop before checking exit conditions
+                    if pos.trailing_stop:
+                        new_sl = self.risk.trailing_stop(
+                            entry_price=pos.entry_price,
+                            current_price=price,
+                            current_stop=pos.stop_loss,
+                            trail_pct=self.risk.config.trail_pct,
+                        )
+                        if new_sl > pos.stop_loss:
+                            self.portfolio.update_trailing_stop(symbol, new_sl)
+                            self.log.info(
+                                f"Trailing stop updated {symbol}: "
+                                f"SL {pos.stop_loss:.4f} → {new_sl:.4f}"
+                            )
+
                     if pos.should_stop_out(price):
                         self._exit_position(symbol, price, "STOP_LOSS")
                     elif pos.should_take_profit(price):
@@ -325,6 +343,7 @@ class TradingEngine:
                 take_profit=size.take_profit,
                 strategy=sig.strategy,
                 order_id=str(order.get("orderId", "")),
+                trailing_stop=self.risk.config.trailing_stop,
             )
             self.risk.record_trade(symbol, "BUY", filled_price, filled_qty, equity)
 
