@@ -1,8 +1,10 @@
 {
   "_comment": "frost-trader config — copy to ~/.frost-trader/config.json",
 
+  "exchange":   "okx",
   "api_key":    "",
   "api_secret": "",
+  "passphrase": "",
   "paper":      true,
   "testnet":    false,
 
