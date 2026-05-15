@@ -28,6 +28,35 @@ That's it. Claude now follows your whisper on every response. Change it anytime.
 
 ---
 
+## 📱 Remote Control — Continue Local Sessions from Anywhere
+
+> **Your session, your machine — accessible from any device.**
+
+Continue a running Claude Code session from your phone, tablet, or any browser without losing context or moving anything to the cloud. Claude keeps running locally; web and mobile are just a window in.
+
+```bash
+# Start a Remote Control server
+claude remote-control --name "My Project"
+
+# Or enable it for an existing session
+/remote-control
+```
+
+That's it. A URL appears. Open it anywhere. Your full environment — filesystem, MCP servers, tools, project config — stays local.
+
+**Key patterns:**
+- `claude remote-control` — dedicated server, supports multiple concurrent connections
+- `claude --remote-control` — interactive local session that's also remotely accessible
+- `/remote-control` — promote an existing in-flight session without restarting
+
+Works with [claude.ai/code](https://claude.ai/code) and the Claude mobile app for iOS/Android.
+
+**Requires:** Claude Code v2.1.51+, Pro/Max/Team/Enterprise plan (API keys not supported).
+
+[Full documentation →](remote-control/)
+
+---
+
 ## 🌐 claude-i18n — Claude Code Command Localization
 
 > **All 55 built-in commands. Fully localized. One command.**
@@ -81,6 +110,7 @@ Currently supports: **Traditional Chinese (繁體中文)**. Adding a new languag
 |------|----------|-------------|
 | **[claude-whisper](claude-whisper/)** | Node.js | 🤫 Inject dynamic instructions into every Claude Code interaction. Mid-session behavior control without restarting. |
 | **[claude-i18n](claude-i18n/)** | Python | 🌐 Localize all 55 Claude Code commands to your language. Names + descriptions. One command to patch, one to restore. |
+| **[remote-control](remote-control/)** | Built-in | 📱 Continue a local Claude Code session from your phone, tablet, or any browser. Your machine, your tools — remotely accessible. |
 
 ### Hooks
 

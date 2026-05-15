@@ -31,7 +31,7 @@ from typing import Dict, List, Optional
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 
-from exchange import BinanceClient, ExchangeError, RateLimitError
+from exchange import BinanceClient, OKXClient, ExchangeError, RateLimitError
 from strategy import (
     Signal, TradeSignal,
     EmaCrossover, RsiMeanReversion, MacdSignal, BollingerBreakout,
@@ -45,8 +45,10 @@ from backtest import Backtester, BacktestConfig, walk_forward, monte_carlo
 # ── Config ────────────────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
+    "exchange": "binance",
     "api_key": "",
     "api_secret": "",
+    "passphrase": "",
     "paper": True,
     "testnet": False,
     "symbols": ["BTCUSDT", "ETHUSDT"],
@@ -97,11 +99,19 @@ def load_config(path: Optional[str] = None) -> Dict:
         except Exception as e:
             print(f"[WARN] Could not load config: {e}. Using defaults.")
 
-    # Env var overrides
+    # Env var overrides — Binance
     if os.getenv("BINANCE_API_KEY"):
         cfg["api_key"] = os.getenv("BINANCE_API_KEY")
     if os.getenv("BINANCE_API_SECRET"):
         cfg["api_secret"] = os.getenv("BINANCE_API_SECRET")
+
+    # Env var overrides — OKX (takes precedence when exchange=okx)
+    if os.getenv("OKX_API_KEY"):
+        cfg["api_key"] = os.getenv("OKX_API_KEY")
+    if os.getenv("OKX_API_SECRET"):
+        cfg["api_secret"] = os.getenv("OKX_API_SECRET")
+    if os.getenv("OKX_PASSPHRASE"):
+        cfg["passphrase"] = os.getenv("OKX_PASSPHRASE")
 
     return cfg
 
@@ -184,12 +194,21 @@ class TradingEngine:
         self.log = log
         self.paper = cfg.get("paper", True)
 
-        self.client = BinanceClient(
-            api_key=cfg.get("api_key", ""),
-            api_secret=cfg.get("api_secret", ""),
-            paper=self.paper,
-            testnet=cfg.get("testnet", False),
-        )
+        exchange = cfg.get("exchange", "binance").lower()
+        if exchange == "okx":
+            self.client = OKXClient(
+                api_key=cfg.get("api_key", ""),
+                api_secret=cfg.get("api_secret", ""),
+                passphrase=cfg.get("passphrase", ""),
+                paper=self.paper,
+            )
+        else:
+            self.client = BinanceClient(
+                api_key=cfg.get("api_key", ""),
+                api_secret=cfg.get("api_secret", ""),
+                paper=self.paper,
+                testnet=cfg.get("testnet", False),
+            )
 
         self.strategy = build_strategy_from_config(cfg)
 

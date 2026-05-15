@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 frost-trader: exchange.py
-Binance REST API client — pure Python stdlib, no external dependencies.
+Exchange clients for Binance and OKX — pure Python stdlib, no external dependencies.
 
 Supports:
   - Spot trading (BUY/SELL market & limit orders)
@@ -12,6 +12,7 @@ Supports:
   - Paper trading mode (no real orders sent)
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -568,6 +569,502 @@ class BinanceClient:
             "used_weight": self._used_weight,
             "paper_mode": self.paper,
             "base_url": self.base_url,
+        }
+
+
+# ── OKX Client ───────────────────────────────────────────────────────────────
+
+OKX_BASE = "https://www.okx.com"
+
+# OKX bar param mapping from Binance-style intervals
+_OKX_INTERVAL_MAP: Dict[str, str] = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m",
+    "1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H",
+    "8h": "8H", "12h": "12H",
+    "1d": "1D", "3d": "3D", "1w": "1W", "1M": "1M",
+}
+
+OKX_KLINE_INTERVALS = set(_OKX_INTERVAL_MAP.keys())
+
+
+def _okx_symbol(symbol: str) -> str:
+    """Convert Binance-style symbol to OKX instId: BTCUSDT → BTC-USDT."""
+    symbol = symbol.upper()
+    for quote in ("USDT", "USDC", "BTC", "ETH", "BNB", "EUR", "USD"):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            base = symbol[: -len(quote)]
+            return f"{base}-{quote}"
+    return symbol
+
+
+def _okx_sign(secret: str, timestamp: str, method: str, path: str, body: str) -> str:
+    message = timestamp + method.upper() + path + body
+    return base64.b64encode(
+        hmac.new(secret.encode(), message.encode(), hashlib.sha256).digest()
+    ).decode()
+
+
+def _okx_ts() -> str:
+    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _okx_parse_error(body: bytes, status: int) -> ExchangeError:
+    try:
+        data = json.loads(body)
+        code = int(data.get("code", status))
+        msg = data.get("msg", body.decode())
+    except Exception:
+        code = status
+        msg = body.decode(errors="replace")
+
+    if status == 429:
+        return RateLimitError(msg, code)
+    if code in (50111, 50113):
+        return AuthError(msg, code)
+    if code == 54000:
+        return InsufficientFundsError(msg, code)
+    if code == 51603:
+        return OrderNotFoundError(msg, code)
+    return ExchangeError(msg, code)
+
+
+class OKXClient:
+    """
+    OKX REST API v5 spot client.
+
+    Uses the same public interface as BinanceClient so TradingEngine
+    can swap exchanges with a single config change.
+
+    Usage:
+        client = OKXClient(api_key="...", api_secret="...", passphrase="...", paper=False)
+        price   = client.get_price("BTCUSDT")          # accepts Binance-style symbols
+        candles = client.get_klines("BTCUSDT", "1h", limit=200)
+        order   = client.market_buy("BTCUSDT", quote_qty=100)
+    """
+
+    def __init__(
+        self,
+        api_key: str = "",
+        api_secret: str = "",
+        passphrase: str = "",
+        paper: bool = True,
+        timeout: int = 10,
+    ):
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.passphrase = passphrase
+        self.paper = paper
+        self.timeout = timeout
+        self._request_count = 0
+
+    # ── Low-level HTTP ────────────────────────────────────────────────────────
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict] = None,
+        body: Optional[Dict] = None,
+        signed: bool = False,
+    ) -> Any:
+        params = params or {}
+        qs = urllib.parse.urlencode(params)
+        url = OKX_BASE + path
+        if qs:
+            url = f"{url}?{qs}"
+
+        body_str = json.dumps(body) if body else ""
+        body_bytes = body_str.encode() if body_str else None
+
+        req_path = path + (f"?{qs}" if qs else "")
+        req = urllib.request.Request(url, data=body_bytes, method=method.upper())
+        req.add_header("Content-Type", "application/json")
+
+        if signed:
+            ts = _okx_ts()
+            sign = _okx_sign(self.api_secret, ts, method, req_path, body_str)
+            req.add_header("OK-ACCESS-KEY", self.api_key)
+            req.add_header("OK-ACCESS-SIGN", sign)
+            req.add_header("OK-ACCESS-TIMESTAMP", ts)
+            req.add_header("OK-ACCESS-PASSPHRASE", self.passphrase)
+
+        self._request_count += 1
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            body_err = e.read()
+            raise _okx_parse_error(body_err, e.code) from None
+        except urllib.error.URLError as e:
+            raise ExchangeError(f"Network error: {e.reason}") from None
+
+        code = data.get("code", "0")
+        if code != "0":
+            msg = data.get("msg", str(data))
+            raise _okx_parse_error(json.dumps(data).encode(), int(code) if code.isdigit() else 0)
+
+        return data.get("data", data)
+
+    def _get(self, path: str, params=None, signed=False):
+        return self._request("GET", path, params=params, signed=signed)
+
+    def _post(self, path: str, body=None):
+        return self._request("POST", path, body=body, signed=True)
+
+    # ── Market Data ───────────────────────────────────────────────────────────
+
+    def ping(self) -> bool:
+        self._get("/api/v5/public/time")
+        return True
+
+    def get_server_time(self) -> int:
+        data = self._get("/api/v5/public/time")
+        return int(data[0]["ts"])
+
+    def get_price(self, symbol: str) -> float:
+        inst_id = _okx_symbol(symbol)
+        data = self._get("/api/v5/market/ticker", {"instId": inst_id})
+        return float(data[0]["last"])
+
+    def get_ticker_24h(self, symbol: str) -> Dict:
+        inst_id = _okx_symbol(symbol)
+        data = self._get("/api/v5/market/ticker", {"instId": inst_id})
+        t = data[0]
+        return {
+            "symbol": symbol,
+            "lastPrice": t["last"],
+            "priceChangePercent": "",
+            "volume": t["vol24h"],
+            "quoteVolume": t["volCcy24h"],
+            "highPrice": t["high24h"],
+            "lowPrice": t["low24h"],
+        }
+
+    def get_orderbook(self, symbol: str, limit: int = 20) -> Dict:
+        inst_id = _okx_symbol(symbol)
+        data = self._get("/api/v5/market/books", {"instId": inst_id, "sz": limit})
+        book = data[0]
+        return {
+            "bids": [[float(p), float(q)] for p, q, *_ in book["bids"]],
+            "asks": [[float(p), float(q)] for p, q, *_ in book["asks"]],
+            "last_update_id": int(book["ts"]),
+        }
+
+    def get_klines(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int = 300,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+    ) -> List[Dict]:
+        if interval not in OKX_KLINE_INTERVALS:
+            raise ValueError(f"Invalid interval '{interval}'. Valid: {OKX_KLINE_INTERVALS}")
+        if not 1 <= limit <= 300:
+            limit = min(300, max(1, limit))
+
+        inst_id = _okx_symbol(symbol)
+        bar = _OKX_INTERVAL_MAP[interval]
+        params: Dict[str, Any] = {"instId": inst_id, "bar": bar, "limit": limit}
+        if start_time:
+            params["after"] = start_time
+        if end_time:
+            params["before"] = end_time
+
+        # OKX returns candles newest-first; reverse to match Binance oldest-first
+        raw = self._get("/api/v5/market/candles", params)
+        candles = []
+        for k in reversed(raw):
+            # [ts, open, high, low, close, vol, volCcy, volCcyQuote, confirm]
+            candles.append({
+                "open_time": int(k[0]),
+                "open": float(k[1]),
+                "high": float(k[2]),
+                "low": float(k[3]),
+                "close": float(k[4]),
+                "volume": float(k[5]),
+                "close_time": int(k[0]),
+                "quote_volume": float(k[7]) if len(k) > 7 else 0.0,
+                "trades": 0,
+                "taker_buy_volume": 0.0,
+            })
+        return candles
+
+    def get_klines_bulk(self, symbol: str, interval: str, total: int = 1000) -> List[Dict]:
+        all_candles: List[Dict] = []
+        end_time = None
+        while len(all_candles) < total:
+            batch = min(300, total - len(all_candles))
+            candles = self.get_klines(symbol, interval, limit=batch, end_time=end_time)
+            if not candles:
+                break
+            all_candles = candles + all_candles
+            end_time = candles[0]["open_time"] - 1
+            if len(candles) < batch:
+                break
+            time.sleep(0.1)
+        return all_candles
+
+    def get_recent_trades(self, symbol: str, limit: int = 50) -> List[Dict]:
+        inst_id = _okx_symbol(symbol)
+        raw = self._get("/api/v5/market/trades", {"instId": inst_id, "limit": limit})
+        return [
+            {
+                "id": t["tradeId"],
+                "price": float(t["px"]),
+                "qty": float(t["sz"]),
+                "time": int(t["ts"]),
+                "is_buyer_maker": t["side"] == "sell",
+            }
+            for t in raw
+        ]
+
+    def get_exchange_info(self, symbol: Optional[str] = None) -> Dict:
+        params: Dict[str, Any] = {"instType": "SPOT"}
+        if symbol:
+            params["instId"] = _okx_symbol(symbol)
+        data = self._get("/api/v5/public/instruments", params)
+        return {"symbols": data}
+
+    # ── Account ───────────────────────────────────────────────────────────────
+
+    def get_account(self) -> Dict:
+        data = self._get("/api/v5/account/balance", signed=True)
+        return data[0] if data else {}
+
+    def get_balances(self) -> Dict[str, Dict[str, float]]:
+        account = self.get_account()
+        result = {}
+        for detail in account.get("details", []):
+            free = float(detail.get("availBal", 0))
+            locked = float(detail.get("frozenBal", 0))
+            if free + locked > 0:
+                result[detail["ccy"]] = {
+                    "free": free,
+                    "locked": locked,
+                    "total": free + locked,
+                }
+        return result
+
+    def get_asset_balance(self, asset: str) -> Dict[str, float]:
+        balances = self.get_balances()
+        return balances.get(asset.upper(), {"free": 0.0, "locked": 0.0, "total": 0.0})
+
+    # ── Orders ────────────────────────────────────────────────────────────────
+
+    def _place_order(self, params: Dict) -> Dict:
+        if self.paper:
+            return self._simulate_order(params)
+
+        body = {
+            "instId": params["instId"],
+            "tdMode": "cash",
+            "side": params["side"],
+            "ordType": params["ordType"],
+            "sz": str(params.get("sz", "")),
+        }
+        if params.get("px"):
+            body["px"] = str(params["px"])
+
+        data = self._post("/api/v5/trade/order", body)
+        return data[0] if data else {}
+
+    def _simulate_order(self, params: Dict) -> Dict:
+        symbol_raw = params.get("symbol", params.get("instId", "UNKNOWN"))
+        try:
+            price = self.get_price(symbol_raw)
+        except Exception:
+            price = 0.0
+
+        sz = float(params.get("sz", 0))
+        quote_sz = float(params.get("quote_sz", 0))
+        if quote_sz and not sz:
+            sz = round(quote_sz / price, 8) if price else 0
+
+        order_id = str(int(time.time() * 1000))
+        return {
+            "ordId": order_id,
+            "clOrdId": f"paper_{order_id}",
+            "instId": _okx_symbol(symbol_raw),
+            "side": params.get("side", "buy"),
+            "ordType": params.get("ordType", "market"),
+            "sz": str(sz),
+            "fillPx": str(price),
+            "fillSz": str(sz),
+            "state": "filled",
+            "_paper": True,
+        }
+
+    def market_buy(
+        self,
+        symbol: str,
+        quantity: Optional[float] = None,
+        quote_qty: Optional[float] = None,
+    ) -> Dict:
+        if quantity is None and quote_qty is None:
+            raise ValueError("Specify either quantity or quote_qty")
+        params: Dict[str, Any] = {
+            "instId": _okx_symbol(symbol),
+            "symbol": symbol,
+            "side": "buy",
+            "ordType": "market",
+        }
+        if quantity is not None:
+            params["sz"] = quantity
+        else:
+            # OKX market buy by quote amount: tgtCcy=quote_ccy
+            params["sz"] = quote_qty
+            params["tgtCcy"] = "quote_ccy"
+            params["quote_sz"] = quote_qty
+        return self._place_order(params)
+
+    def market_sell(self, symbol: str, quantity: float) -> Dict:
+        params: Dict[str, Any] = {
+            "instId": _okx_symbol(symbol),
+            "symbol": symbol,
+            "side": "sell",
+            "ordType": "market",
+            "sz": quantity,
+        }
+        return self._place_order(params)
+
+    def limit_buy(
+        self,
+        symbol: str,
+        quantity: float,
+        price: float,
+        time_in_force: str = "GTC",
+    ) -> Dict:
+        params: Dict[str, Any] = {
+            "instId": _okx_symbol(symbol),
+            "symbol": symbol,
+            "side": "buy",
+            "ordType": "limit",
+            "sz": quantity,
+            "px": price,
+        }
+        return self._place_order(params)
+
+    def limit_sell(
+        self,
+        symbol: str,
+        quantity: float,
+        price: float,
+        time_in_force: str = "GTC",
+    ) -> Dict:
+        params: Dict[str, Any] = {
+            "instId": _okx_symbol(symbol),
+            "symbol": symbol,
+            "side": "sell",
+            "ordType": "limit",
+            "sz": quantity,
+            "px": price,
+        }
+        return self._place_order(params)
+
+    def stop_loss_limit(
+        self,
+        symbol: str,
+        quantity: float,
+        stop_price: float,
+        price: float,
+        time_in_force: str = "GTC",
+    ) -> Dict:
+        # OKX algo order: conditional stop-loss
+        if self.paper:
+            return self._simulate_order({
+                "instId": _okx_symbol(symbol),
+                "symbol": symbol,
+                "side": "sell",
+                "ordType": "limit",
+                "sz": quantity,
+                "px": price,
+            })
+        body = {
+            "instId": _okx_symbol(symbol),
+            "tdMode": "cash",
+            "side": "sell",
+            "ordType": "conditional",
+            "sz": str(quantity),
+            "slTriggerPx": str(stop_price),
+            "slOrdPx": str(price),
+            "slTriggerPxType": "last",
+        }
+        data = self._post("/api/v5/trade/order-algo", body)
+        return data[0] if data else {}
+
+    def cancel_order(self, symbol: str, order_id: int) -> Dict:
+        if self.paper:
+            return {"ordId": order_id, "state": "canceled", "_paper": True}
+        body = {"instId": _okx_symbol(symbol), "ordId": str(order_id)}
+        data = self._post("/api/v5/trade/cancel-order", body)
+        return data[0] if data else {}
+
+    def get_open_orders(self, symbol: Optional[str] = None) -> List[Dict]:
+        if self.paper:
+            return []
+        params: Dict[str, Any] = {"instType": "SPOT"}
+        if symbol:
+            params["instId"] = _okx_symbol(symbol)
+        return self._get("/api/v5/trade/orders-pending", params, signed=True)
+
+    def get_order(self, symbol: str, order_id: int) -> Dict:
+        if self.paper:
+            return {"ordId": order_id, "state": "filled", "_paper": True}
+        data = self._get(
+            "/api/v5/trade/order",
+            {"instId": _okx_symbol(symbol), "ordId": str(order_id)},
+            signed=True,
+        )
+        return data[0] if data else {}
+
+    def get_order_history(self, symbol: str, limit: int = 50) -> List[Dict]:
+        if self.paper:
+            return []
+        return self._get(
+            "/api/v5/trade/orders-history",
+            {"instType": "SPOT", "instId": _okx_symbol(symbol), "limit": limit},
+            signed=True,
+        )
+
+    # ── Symbol Info Helpers ───────────────────────────────────────────────────
+
+    def get_symbol_filters(self, symbol: str) -> Dict:
+        info = self.get_exchange_info(symbol)
+        for inst in info.get("symbols", []):
+            if inst.get("instId") == _okx_symbol(symbol):
+                return {
+                    "base_asset": inst.get("baseCcy", ""),
+                    "quote_asset": inst.get("quoteCcy", ""),
+                    "min_qty": float(inst.get("minSz", 0)),
+                    "step_size": float(inst.get("lotSz", 1e-8)),
+                    "tick_size": float(inst.get("tickSz", 1e-8)),
+                    "min_notional": 0.0,
+                }
+        return {}
+
+    def round_qty(self, symbol: str, qty: float) -> float:
+        filters = self.get_symbol_filters(symbol)
+        step = filters.get("step_size", 1e-8)
+        if step <= 0:
+            return qty
+        precision = max(0, round(-1 * (len(str(step).rstrip("0")) - 2)))
+        return round(round(qty / step) * step, precision)
+
+    def round_price(self, symbol: str, price: float) -> float:
+        filters = self.get_symbol_filters(symbol)
+        tick = filters.get("tick_size", 1e-8)
+        if tick <= 0:
+            return price
+        precision = max(0, round(-1 * (len(str(tick).rstrip("0")) - 2)))
+        return round(round(price / tick) * tick, precision)
+
+    def stats(self) -> Dict:
+        return {
+            "total_requests": self._request_count,
+            "paper_mode": self.paper,
+            "base_url": OKX_BASE,
+            "exchange": "okx",
         }
 
 
